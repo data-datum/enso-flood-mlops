@@ -26,22 +26,22 @@ This system bridges operational hydrology and production MLOps by:
 ## System Architecture
 
 ```text
-[INA Hydrometric API + 15d Precipitation Forecast + NOAA ONI Index]
+[INA Hydrometric API + Open-Meteo 15d Precipitation Forecast + NOAA ONI Index]
                                 │
                                 ▼
-               src/ingestion/ingest_daily.py
-        (Daily API pull + operational forward-fill fallback)
+                src/ingestion/fetch_hydro.py
+            (Daily API pull + Pandera data contracts)
                                 │
                                 ▼
-          DuckDB Feature Store (feature_store_daily)
-           ├── River stage lags (1d, 3d, 7d, 14d, 30d)
-           ├── Accumulated rainfall (3d, 7d, 15d, 30d)
-           └── ENSO regime features (oni_index, oni_trend_90d, is_el_nino)
+       DuckDB / MotherDuck Feature Store (feature_store_daily)
+            ├── River stage dynamics (24h/48h/7d diffs, 7d rolling mean)
+            ├── Accumulated rainfall (3d, 7d, 15d, 30d)
+            └── ENSO regime features (oni_index, oni_trend_90d, is_el_nino)
                                 │
           ┌─────────────────────┴─────────────────────┐
           ▼                                           ▼
 [Shadow Eval & Drift Monitor]               [15-Day Quantile Inference]
- MLflow Registry (@champion / @shadow)       src/inference/predict_15d.py
+ DagsHub MLflow (@champion / @shadow)        src/inference/predict_15d.py
  Retrospective MAE & Pinball Loss            LightGBM Quantile (P10/P50/P90)
  30d PSI Feature Drift Check                          │
           │                                           ▼
@@ -55,8 +55,6 @@ This system bridges operational hydrology and production MLOps by:
                                      ├── GET /forecast/{station_id}
                                      ├── GET /alerts/latest
                                      └── GET /metrics (Prometheus)
-
-
 ```
 
 
@@ -66,35 +64,42 @@ This system bridges operational hydrology and production MLOps by:
 enso-flood-mlops/
 ├── .github/
 │   └── workflows/
-│       └── daily_forecast.yml      # Automated daily cron execution (16:00 UTC)
-├── data/
-│   ├── parquet_backup/             # Partitioned historical backups
-│   ├── processed/                  # Processed training & feature datasets
-│   └── quarantine/                 # Data contract validation rejects
+│       ├── bootstrap_train.yml     # Manual MotherDuck init, backfill & training (Python 3.12)
+│       └── daily_forecast.yml      # Automated daily cron execution (16:00 UTC / 13:00 AR)
 ├── src/
 │   ├── api/
-│   │   ├── __init__.py
 │   │   └── main.py                 # FastAPI service (/health, /forecast, /alerts/latest, /metrics)
+│   ├── common/
+│   │   ├── db.py                   # DuckDB local / MotherDuck connection factory
+│   │   ├── ml_utils.py             # MLflow tracking URI configuration (local / DagsHub)
+│   │   └── time_utils.py           # Argentina timezone helpers (America/Argentina/Buenos_Aires)
+│   ├── db/
+│   │   └── init_db.py              # Schema initialization & station metadata seed
 │   ├── features/
-│   │   └── build_features.py       # Polars/DuckDB feature engineering & 15d inference matrix
+│   │   └── build_features.py       # Polars/DuckDB feature store & 15d inference matrix
 │   ├── flows/
 │   │   └── daily_pipeline.py       # Unified daily end-to-end MLOps orchestrator
 │   ├── inference/
 │   │   ├── alerts.py               # ENSO-adaptive threshold logic & Telegram alert formatter
 │   │   └── predict_15d.py          # Multi-horizon P10/P50/P90 inference & flood probability
 │   ├── ingestion/
-│   │   ├── __init__.py
-│   │   ├── fetch_ina.py            # Instituto Nacional del Agua (INA) API connector
-│   │   └── ingest_daily.py         # Daily ingestion with operational forward-fill fallback
+│   │   ├── backfill_history.py     # Historical ERA5 + INA + ONI backfill
+│   │   ├── contracts.py            # Pandera schemas & quarantine handling
+│   │   ├── fetch_enso.py           # NOAA ONI index connector
+│   │   ├── fetch_hydro.py          # Daily weather + INA hydrometric ingestion
+│   │   └── fetch_ina.py            # Instituto Nacional del Agua (INA) API connector
 │   └── models/
+│       ├── backtest.py             # Expanding-window CV & probabilistic metrics
 │       ├── evaluate_shadow.py      # Retrospective evaluation & @shadow -> @champion promotion
-│       └── train.py                # Expanding-window LightGBM quantile model training
+│       ├── features_config.py      # Shared feature & quantile configuration
+│       └── train.py                # Quantile LightGBM training & MLflow registry promotion
 ├── .dockerignore
+├── .env.example
+├── .gitattributes
 ├── .gitignore
 ├── Dockerfile
-├── requirements.txt
+├── pyproject.toml
 └── README.md
-
 ```
 
 
@@ -102,36 +107,54 @@ enso-flood-mlops/
 
 ### 1. Local Installation
 
-```text
-git clone [https://github.com/data-datum/enso-flood-mlops.git](https://github.com/data-datum/enso-flood-mlops.git)
+```bash
+git clone https://github.com/data-datum/enso-flood-mlops.git
 cd enso-flood-mlops
 python -m venv .venv
-source .venv/bin/activate  # On Windows PowerShell: .\.venv\Scripts\activate
-pip install -r requirements.txt
+source .venv/bin/activate  # On Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -e .
+cp .env.example .env       # Configure local or MotherDuck/DagsHub/Telegram credentials
 ```
 
-### 2. Run the Daily End-to-End Pipeline
-Executes daily ingestion, feature store update, retrospective shadow scoring, 30-day PSI drift monitoring, 15-day quantile inference, and alert evaluation:
+### 2. Bootstrap (First-Time Setup)
 
+Initialize schema, backfill 3 years of history, build features, and register the initial `@champion` model:
 
-```text
+```bash
+python -m src.db.init_db
+python -m src.ingestion.backfill_history --years-back 3
+python -m src.features.build_features
+python -m src.models.train --alias champion
+```
+
+In production (GitHub Actions + MotherDuck + DagsHub), trigger the **Bootstrap MotherDuck & Train Model (DagsHub)** workflow manually from the *Actions* tab.
+
+### 3. Run the Daily End-to-End Pipeline
+
+Executes daily ingestion, feature store update, freshness checks, retrospective shadow scoring, 30-day PSI drift monitoring, 15-day quantile inference, and alert evaluation:
+
+```bash
 python -m src.flows.daily_pipeline
 ```
 
-### 3. Launch the FastAPI Service
+### 4. Launch the FastAPI Service
 
-
-
-```text
+```bash
 uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 ```
 
+Or with Docker:
 
-Swagger UI: http://127.0.0.1:8000/docs
+```bash
+docker build -t enso-flood-api .
+docker run --env-file .env -p 8000:8000 enso-flood-api
+```
 
-Latest Alerts JSON: http://127.0.0.1:8000/alerts/latest
+- Swagger UI: http://127.0.0.1:8000/docs
+- Health Check: http://127.0.0.1:8000/health
+- Latest Alerts JSON: http://127.0.0.1:8000/alerts/latest
+- Prometheus Metrics: http://127.0.0.1:8000/metrics
 
-Prometheus Metrics: http://127.0.0.1:8000/metrics
 
 
 

@@ -1,10 +1,9 @@
-﻿from pathlib import Path
-import duckdb
+﻿import duckdb
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
-from src.inference.alerts import classify_enso_regime, evaluate_alerts
 
-DB_PATH = Path("data/flood_monitor.duckdb")
+from src.common.db import get_connection
+from src.inference.alerts import classify_enso_regime, evaluate_alerts
 
 app = FastAPI(
     title="ENSO & Paraná-Uruguay 15-Day Flood Forecasting API",
@@ -13,31 +12,43 @@ app = FastAPI(
 )
 
 
+def _safe_scalar(con: duckdb.DuckDBPyConnection, query: str):
+    try:
+        row = con.sql(query).fetchone()
+        return row[0] if row else None
+    except duckdb.CatalogException:
+        return None
+
+
 @app.get("/health")
 def health_check() -> dict:
-    con = duckdb.connect(str(DB_PATH), read_only=True)
+    con = get_connection(read_only=True)
     try:
-        latest_obs = con.sql("SELECT MAX(event_date) FROM feature_store_daily").fetchall()[0][0]
-        latest_fc = con.sql(
-            "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
-        ).fetchall()[0][0]
+        latest_obs = _safe_scalar(con, "SELECT MAX(event_date) FROM feature_store_daily")
+        latest_fc = _safe_scalar(
+            con, "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
+        )
     finally:
         con.close()
 
     return {
         "status": "ok",
-        "latest_observation_date": str(latest_obs),
-        "latest_forecast_date": str(latest_fc),
+        "latest_observation_date": str(latest_obs) if latest_obs is not None else None,
+        "latest_forecast_date": str(latest_fc) if latest_fc is not None else None,
     }
 
 
 @app.get("/forecast/{station_id}")
 def get_station_forecast(station_id: str, alias: str = "@champion") -> dict:
-    con = duckdb.connect(str(DB_PATH), read_only=True)
+    con = get_connection(read_only=True)
     try:
-        latest_date = con.sql(
-            "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
-        ).fetchall()[0][0]
+        latest_date = _safe_scalar(
+            con, "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
+        )
+        if latest_date is None:
+            raise HTTPException(
+                status_code=404, detail="Todavía no hay pronósticos emitidos."
+            )
 
         df = con.execute(
             """
@@ -62,11 +73,17 @@ def get_station_forecast(station_id: str, alias: str = "@champion") -> dict:
             """,
             [station_id.upper(), alias, latest_date],
         ).df()
+    except duckdb.CatalogException as exc:
+        raise HTTPException(
+            status_code=404, detail="Base sin tablas de pronóstico inicializadas."
+        ) from exc
     finally:
         con.close()
 
     if df.empty:
-        raise HTTPException(status_code=404, detail=f"Sin pronósticos para estación '{station_id}'.")
+        raise HTTPException(
+            status_code=404, detail=f"Sin pronósticos para estación '{station_id}'."
+        )
 
     return {
         "station_id": station_id.upper(),
@@ -83,34 +100,41 @@ def get_station_forecast(station_id: str, alias: str = "@champion") -> dict:
 
 @app.get("/alerts/latest")
 def get_latest_alerts() -> dict:
-    messages = evaluate_alerts()
+    try:
+        messages = evaluate_alerts(notify=False)
+    except (RuntimeError, duckdb.CatalogException) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"alerts": messages}
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
 def prometheus_metrics() -> str:
-    con = duckdb.connect(str(DB_PATH), read_only=True)
+    con = get_connection(read_only=True)
     try:
-        oni_rows = con.sql(
-            "SELECT CAST(oni_index AS DOUBLE) FROM feature_store_daily WHERE oni_index IS NOT NULL ORDER BY event_date DESC LIMIT 1"
-        ).fetchall()
-        oni_val = float(oni_rows[0][0]) if oni_rows else 0.0
+        oni_raw = _safe_scalar(
+            con,
+            "SELECT CAST(oni_index AS DOUBLE) FROM feature_store_daily "
+            "WHERE oni_index IS NOT NULL ORDER BY event_date DESC LIMIT 1",
+        )
+        oni_val = float(oni_raw) if oni_raw is not None else 0.0
 
-        latest_date = con.sql(
-            "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
-        ).fetchall()[0][0]
+        latest_date = _safe_scalar(
+            con, "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
+        )
 
-        max_probs = con.execute(
-            """
-            SELECT station_id, MAX(flood_prob) AS max_flood_prob, MAX(pred_p90) AS peak_p90_m
-            FROM prediction_logs
-            WHERE CAST(forecast_issued_at AS DATE) = ?
-              AND model_alias = '@champion'
-            GROUP BY station_id
-            ORDER BY station_id
-            """,
-            [latest_date],
-        ).fetchall()
+        max_probs = []
+        if latest_date is not None:
+            max_probs = con.execute(
+                """
+                SELECT station_id, MAX(flood_prob) AS max_flood_prob, MAX(pred_p90) AS peak_p90_m
+                FROM prediction_logs
+                WHERE CAST(forecast_issued_at AS DATE) = ?
+                  AND model_alias = '@champion'
+                GROUP BY station_id
+                ORDER BY station_id
+                """,
+                [latest_date],
+            ).fetchall()
     finally:
         con.close()
 
@@ -122,12 +146,17 @@ def prometheus_metrics() -> str:
         "# HELP station_max_flood_prob_15d Maximum 15-day flood exceedance probability",
         "# TYPE station_max_flood_prob_15d gauge",
     ]
-    for st_id, max_prob, peak_p90 in max_probs:
-        lines.append(f'station_max_flood_prob_15d{{station_id="{st_id}"}} {float(max_prob):.4f}')
+    for st_id, max_prob, _ in max_probs:
+        lines.append(
+            f'station_max_flood_prob_15d{{station_id="{st_id}"}} {float(max_prob):.4f}'
+        )
 
     lines.append("# HELP station_peak_p90_meters Peak 15-day P90 river level forecast in meters")
     lines.append("# TYPE station_peak_p90_meters gauge")
     for st_id, _, peak_p90 in max_probs:
-        lines.append(f'station_peak_p90_meters{{station_id="{st_id}"}} {float(peak_p90):.4f}')
+        lines.append(
+            f'station_peak_p90_meters{{station_id="{st_id}"}} {float(peak_p90):.4f}'
+        )
 
     return "\n".join(lines) + "\n"
+

@@ -1,0 +1,80 @@
+name: Bootstrap MotherDuck & Train Model (DagsHub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_backfill:
+        description: "Ejecutar backfill histórico en MotherDuck (marcar true la primera vez)"
+        type: boolean
+        default: true
+      years_back:
+        description: "Años de historial a descargar en el backfill"
+        type: string
+        default: "3"
+      model_alias:
+        description: "Alias a asignar en MLflow Model Registry"
+        type: choice
+        options:
+          - champion
+          - shadow
+        default: champion
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap-train
+  cancel-in-progress: false
+
+jobs:
+  bootstrap-and-train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DB_BACKEND: motherduck
+      MOTHERDUCK_TOKEN: ${{ secrets.MOTHERDUCK_TOKEN }}
+      MOTHERDUCK_DB: flood_monitor
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: 1. Initialize MotherDuck schema & seed stations
+        run: python -m src.db.init_db
+
+      - name: 2. Run historical backfill (ERA5 + INA + ONI)
+        if: ${{ inputs.run_backfill }}
+        run: python -m src.ingestion.backfill_history --years-back "${{ inputs.years_back }}"
+
+      - name: 3. Build feature store & multi-horizon training dataset
+        run: python -m src.features.build_features
+
+      - name: 4. Backtest, train & register model in DagsHub MLflow
+        run: python -m src.models.train --alias "${{ inputs.model_alias }}"
+
+      - name: Notify failure on Telegram
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "${TELEGRAM_BOT_TOKEN}" ] && [ -n "${TELEGRAM_CHAT_ID}" ]; then
+            curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=⚠️ Bootstrap/Entrenamiento ENSO-Flood FALLÓ. Revisar: ${RUN_URL}"
+          fi

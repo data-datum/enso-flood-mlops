@@ -1,11 +1,10 @@
 import os
-from pathlib import Path
 import urllib.parse
 import urllib.request
-import duckdb
-import pandas as pd
 
-DB_PATH = Path("data/flood_monitor.duckdb")
+from loguru import logger
+
+from src.common.db import get_connection
 
 
 def classify_enso_regime(oni_index: float) -> str:
@@ -22,23 +21,43 @@ def send_telegram_message(text: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
+        logger.warning("Telegram no configurado; no se envía la notificación.")
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return resp.status == 200
+
+    # Si el Markdown no parsea (ej. guiones bajos en AR_COR_001), reintenta en texto plano
+    for parse_mode in ("Markdown", None):
+        payload = {"chat_id": chat_id, "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        data = urllib.parse.urlencode(payload).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=data, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status == 200
+        except Exception as exc:
+            logger.warning(f"Telegram falló (parse_mode={parse_mode}): {exc}")
+    return False
 
 
-def evaluate_alerts(issued_date: str | None = None) -> list[str]:
-    con = duckdb.connect(str(DB_PATH))
+def evaluate_alerts(issued_date: str | None = None, notify: bool = True) -> list[str]:
+    """
+    Evalúa alertas ENSO + cotas locales sobre las predicciones @champion.
+
+    issued_date: fecha de emisión a evaluar. Si es None, usa la última disponible
+                 en prediction_logs (útil para la API; el pipeline diario pasa hoy).
+    notify:      si es False no envía nada a Telegram (la API usa False).
+    """
+    con = get_connection(read_only=True)
     try:
         if issued_date is None:
-            rows = con.sql(
+            latest = con.sql(
                 "SELECT MAX(CAST(forecast_issued_at AS DATE)) FROM prediction_logs"
-            ).fetchall()
-            issued_date = str(rows[0][0])
+            ).fetchall()[0][0]
+            if latest is None:
+                raise RuntimeError("prediction_logs está vacía; no hay nada que evaluar.")
+            issued_date = str(latest)
 
         # 1. Estado macro ENSO más reciente
         oni_rows = con.sql(
@@ -55,7 +74,7 @@ def evaluate_alerts(issued_date: str | None = None) -> list[str]:
         enso_state = classify_enso_regime(oni_val)
         is_el_nino = oni_val >= 0.5
 
-    # 2. Cruzar pronóstico @champion con cotas de alerta/evacuación de cada estación
+        # 2. Cruzar pronóstico @champion con cotas de alerta/evacuación de cada estación
         stations_df = con.sql("SELECT * FROM stations").df()
         label_col = next(
             (c for c in ["station_name", "name", "location", "river_name"] if c in stations_df.columns),
@@ -86,6 +105,9 @@ def evaluate_alerts(issued_date: str | None = None) -> list[str]:
     finally:
         con.close()
 
+    if df.empty:
+        raise RuntimeError(f"Sin predicciones @champion para issued_date={issued_date}.")
+
     alerts: list[str] = []
     header = (
         f"*REPORTE HIDROMETEOROLÓGICO 15D ({issued_date})*\n"
@@ -94,7 +116,7 @@ def evaluate_alerts(issued_date: str | None = None) -> list[str]:
     )
     alerts.append(header)
 
-    # En régimen El Niño se vigila P90; en Neutral se vigila P50[cite: 1]
+    # En régimen El Niño se vigila P90; en Neutral se vigila P50
     eval_col = "pred_p90" if is_el_nino else "pred_p50"
 
     for station_id, grp in df.groupby("station_id"):
@@ -109,15 +131,15 @@ def evaluate_alerts(issued_date: str | None = None) -> list[str]:
             first = evac_hits.iloc[0]
             alerts.append(
                 f"🚨 *[EVACUACIÓN] {station_id} ({st_name})*: {eval_col}={first[eval_col]:.2f} m "
-                f"(cota={evac_th:.2f} m) proyectado para *{first['target_date']}* (h=+{first['horizon_day']}d, "
-                f"prob={first['flood_prob']*100:.1f}%)."
+                f"(cota={evac_th:.2f} m) proyectado para *{first['target_date']}* "
+                f"(h=+{first['horizon_day']}d, prob={first['flood_prob'] * 100:.1f}%)."
             )
         elif not alert_hits.empty:
             first = alert_hits.iloc[0]
             alerts.append(
                 f"⚠️ *[ALERTA] {station_id} ({st_name})*: {eval_col}={first[eval_col]:.2f} m "
-                f"(cota={alert_th:.2f} m) proyectado para *{first['target_date']}* (h=+{first['horizon_day']}d, "
-                f"prob={first['flood_prob']*100:.1f}%)."
+                f"(cota={alert_th:.2f} m) proyectado para *{first['target_date']}* "
+                f"(h=+{first['horizon_day']}d, prob={first['flood_prob'] * 100:.1f}%)."
             )
         else:
             peak = grp.loc[grp[eval_col].idxmax()]
@@ -127,10 +149,12 @@ def evaluate_alerts(issued_date: str | None = None) -> list[str]:
             )
 
     full_report = "\n".join(alerts)
-    print("\n" + full_report + "\n")
-
-    if send_telegram_message(full_report):
-        print("Notificación enviada por Telegram correctamente.")
+    if notify:
+        logger.info("\n" + full_report)
+        if send_telegram_message(full_report):
+            logger.success("Notificación enviada por Telegram.")
+        else:
+            logger.warning("No se pudo enviar la notificación por Telegram.")
 
     return alerts
 

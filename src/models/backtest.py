@@ -1,15 +1,15 @@
 from datetime import timedelta
 from pathlib import Path
-import duckdb
 import lightgbm as lgb
 import mlflow
 import numpy as np
 import pandas as pd
 import polars as pl
 from sklearn.metrics import average_precision_score, mean_absolute_error, mean_pinball_loss
+from src.common.db import get_connection
+from src.common.ml_utils import configure_mlflow
 from src.models.features_config import CATEGORICAL_COLS, FEATURE_COLS, QUANTILES, TARGET_COL
 
-DB_PATH = Path("data/flood_monitor.duckdb")
 TRAIN_PATH = Path("data/processed/train_multihorizon.parquet")
 
 
@@ -54,12 +54,14 @@ def compute_flood_probability(p10: np.ndarray, p50: np.ndarray, p90: np.ndarray,
 def run_expanding_backtest(n_splits: int = 3, test_days: int = 60) -> dict[str, float]:
     train_df = pl.read_parquet(TRAIN_PATH)
 
-    # Traer cotas de alerta desde DuckDB para evaluar PR-AUC de desborde
-    con = duckdb.connect(str(DB_PATH))
-    stations_df = pl.from_arrow(
-        con.sql("SELECT station_id, CAST(alert_threshold_m AS DOUBLE) AS alert_threshold_m FROM stations").to_arrow_table()
-    )
-    con.close()
+    # Traer cotas de alerta desde DuckDB/MotherDuck para evaluar PR-AUC de desborde
+    con = get_connection(read_only=True)
+    try:
+        stations_df = pl.from_arrow(
+            con.sql("SELECT station_id, CAST(alert_threshold_m AS DOUBLE) AS alert_threshold_m FROM stations").to_arrow_table()
+        )
+    finally:
+        con.close()
 
     train_df = train_df.join(stations_df, on="station_id", how="left")
 
@@ -67,7 +69,7 @@ def run_expanding_backtest(n_splits: int = 3, test_days: int = 60) -> dict[str, 
     min_date = train_df["event_date"].min()
     print(f"Rango histórico para backtesting: {min_date} -> {max_date}")
 
-    mlflow.set_tracking_uri("sqlite:///mlflow.db")
+    configure_mlflow()
     mlflow.set_experiment("enso-flood-15d-backtest")
 
     all_preds = []

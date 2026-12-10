@@ -1,11 +1,14 @@
+from datetime import date
 from pathlib import Path
+
 import duckdb
 import numpy as np
 import polars as pl
-from src.ingestion.contracts import feature_store_schema
-from datetime import date
+from loguru import logger
 
-DB_PATH = Path("data/flood_monitor.duckdb")
+from src.common.db import get_connection
+from src.common.time_utils import today_ar
+from src.ingestion.contracts import feature_store_schema
 
 
 def build_antecedent_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
@@ -13,7 +16,7 @@ def build_antecedent_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
     raw_df = pl.from_arrow(
         con.execute(
             """
-            SELECT 
+            SELECT
                 CAST(event_date AS DATE) AS event_date,
                 station_id,
                 CAST(precip_mm AS DOUBLE) AS precip_mm,
@@ -28,7 +31,9 @@ def build_antecedent_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
     if raw_df.is_empty():
         raise ValueError("La tabla raw_observations está vacía.")
 
-    # Rellenar fechas faltantes por estación para que rolling_sum(window_size="7d") sea exacto
+    # Rellenar fechas faltantes por estación para que las ventanas móviles (por filas)
+    # equivalgan a ventanas de días calendario.
+    # Nota: precip_mm nulo se rellena con 0.0 porque feature_store_schema exige no-nulos.
     df = (
         raw_df.sort(["station_id", "event_date"])
         .upsample(time_column="event_date", every="1d", group_by="station_id")
@@ -39,7 +44,7 @@ def build_antecedent_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         )
     )
 
-# 1. Acumulados de lluvia (proxy de saturación del suelo, evitando ruido flotante negativo)
+    # 1. Acumulados de lluvia (proxy de saturación del suelo; clip evita ruido flotante negativo)
     df = df.with_columns(
         pl.col("precip_mm")
         .rolling_sum(window_size=3, min_samples=1)
@@ -67,7 +72,7 @@ def build_antecedent_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
         .alias("precip_acc_30d"),
     )
 
-# 2. Dinámica del nivel del río (tasas de crecida/bajante y media móvil)
+    # 2. Dinámica del nivel del río (tasas de crecida/bajante y media móvil)
     df = df.with_columns(
         (pl.col("river_level_m") - pl.col("river_level_m").shift(1))
         .over("station_id")
@@ -93,26 +98,28 @@ def build_antecedent_features(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
     )
 
     # Validar con Pandera antes de persistir
-    validated_df = feature_store_schema.validate(df)
-    return validated_df
+    return feature_store_schema.validate(df)
+
 
 def build_inference_matrix(
-    con: duckdb.DuckDBPyConnection, features_df: pl.DataFrame, issued_date: str | None = None
+    con: duckdb.DuckDBPyConnection,
+    features_df: pl.DataFrame,
+    issued_date: str | date | None = None,
 ) -> pl.DataFrame:
     """Construye la matriz (station_id x horizon 1..15) para inferencia diaria."""
 
+    # Por defecto, HOY (hora Argentina): nunca inferir silenciosamente con un pronóstico viejo
     if issued_date is None:
-        issued_date_val = con.sql("SELECT MAX(issued_date) FROM forecast_inputs").fetchall()[0][0]
+        issued_date_val = today_ar()
     elif isinstance(issued_date, str):
         issued_date_val = date.fromisoformat(issued_date)
     else:
         issued_date_val = issued_date
 
-
     fc_df = pl.from_arrow(
         con.execute(
             """
-            SELECT 
+            SELECT
                 CAST(issued_date AS DATE) AS issued_date,
                 CAST(target_date AS DATE) AS target_date,
                 station_id,
@@ -125,10 +132,16 @@ def build_inference_matrix(
         ).to_arrow_table()
     )
 
-    # Calcular horizonte h = (target_date - issued_date) en días y lluvia futura acumulada hasta t+h
+    if fc_df.is_empty():
+        raise ValueError(f"No hay filas en forecast_inputs con issued_date={issued_date_val}.")
+
+    # Horizonte h = (target_date - issued_date) en días y lluvia futura acumulada hasta t+h
     fc_horizons = (
         fc_df.with_columns(
-            (pl.col("target_date") - pl.col("issued_date")).dt.total_days().cast(pl.Int32).alias("horizon_day")
+            (pl.col("target_date") - pl.col("issued_date"))
+            .dt.total_days()
+            .cast(pl.Int32)
+            .alias("horizon_day")
         )
         .filter((pl.col("horizon_day") >= 1) & (pl.col("horizon_day") <= 15))
         .sort(["station_id", "horizon_day"])
@@ -138,27 +151,27 @@ def build_inference_matrix(
         )
     )
 
-    # Unir el estado de la cuenca en issued_date (t) con los 15 horizontes futuros
+    # Estado de la cuenca en issued_date (t) unido con los 15 horizontes futuros
     state_t = (
         features_df.filter(pl.col("event_date") <= pl.lit(issued_date_val))
         .sort(["station_id", "event_date"])
         .group_by("station_id")
         .last()
     )
-    inference_df = fc_horizons.join(state_t, on="station_id", how="inner")
-
-    return inference_df
+    return fc_horizons.join(state_t, on="station_id", how="inner")
 
 
 def build_training_dataset(
     features_df: pl.DataFrame, max_horizon: int = 15, seed: int = 42
 ) -> pl.DataFrame:
     """
-    Genera dataset supervisado histórico (Direct Multi-Step) simulando incertidumbre 
+    Genera dataset supervisado histórico (Direct Multi-Step) simulando incertidumbre
     de pronóstico meteorológico creciente con el horizonte h.
     """
     rng = np.random.default_rng(seed)
-    base = features_df.sort(["station_id", "event_date"]).filter(pl.col("river_level_m").is_not_null())
+    base = features_df.sort(["station_id", "event_date"]).filter(
+        pl.col("river_level_m").is_not_null()
+    )
 
     horizon_frames = []
     for h in range(1, max_horizon + 1):
@@ -177,7 +190,7 @@ def build_training_dataset(
             (pl.col("event_date") + pl.duration(days=h)).alias("target_date"),
         ).filter(pl.col("target_river_level_m").is_not_null())
 
-        # Inyección de ruido calibrado: sigma crece ~3% por día de horizonte (ej. 45% en día 15)
+        # Ruido calibrado: sigma crece ~3% por día de horizonte (ej. 45% en el día 15)
         n = len(df_h)
         sigma = 0.03 * h
         noise_acc = np.clip(rng.normal(loc=1.0, scale=sigma, size=n), 0.2, 2.5)
@@ -190,28 +203,33 @@ def build_training_dataset(
 
         horizon_frames.append(df_h)
 
-    train_df = pl.concat(horizon_frames).sort(["station_id", "event_date", "horizon_day"])
-    return train_df
+    return pl.concat(horizon_frames).sort(["station_id", "event_date", "horizon_day"])
 
 
-def run_feature_pipeline() -> None:
-    con = duckdb.connect(str(DB_PATH))
+def run_feature_pipeline(rebuild_training: bool = False) -> None:
+    """
+    Reconstruye feature_store_daily. El dataset de entrenamiento (15x filas, solo lo usa
+    train.py) se regenera únicamente si rebuild_training=True.
+    """
+    con = get_connection()
     try:
         features_df = build_antecedent_features(con)
 
-        # Persistir feature_store_daily en DuckDB y respaldo Parquet
         con.register("features_view", features_df.to_arrow())
         con.execute("CREATE OR REPLACE TABLE feature_store_daily AS SELECT * FROM features_view")
+        con.unregister("features_view")
+        logger.info(f"feature_store_daily guardada: {len(features_df):,} filas.")
 
-        train_df = build_training_dataset(features_df, max_horizon=15)
-        Path("data/processed").mkdir(parents=True, exist_ok=True)
-        train_df.write_parquet("data/processed/train_multihorizon.parquet")
-
-        print(f"feature_store_daily guardada: {len(features_df):,} filas.")
-        print(f"Dataset de entrenamiento generado: {len(train_df):,} filas (horizontes 1..15).")
+        if rebuild_training:
+            train_df = build_training_dataset(features_df, max_horizon=15)
+            Path("data/processed").mkdir(parents=True, exist_ok=True)
+            train_df.write_parquet("data/processed/train_multihorizon.parquet")
+            logger.info(f"Dataset de entrenamiento: {len(train_df):,} filas (horizontes 1..15).")
     finally:
         con.close()
 
 
 if __name__ == "__main__":
-    run_feature_pipeline()
+    # Ejecutado a mano regenera también el dataset de entrenamiento;
+    # el pipeline diario llama run_feature_pipeline() sin reconstruirlo.
+    run_feature_pipeline(rebuild_training=True)

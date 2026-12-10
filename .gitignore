@@ -11,9 +11,12 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Bases locales y artefactos de entrenamiento (se regeneran con el pipeline)
+# Bases locales y artefactos regenerables (se regeneran con el pipeline)
 data/*.duckdb
 data/*.duckdb.wal
+data/processed/
+data/quarantine/
+data/parquet_backup/
 mlflow.db
 mlruns/
 

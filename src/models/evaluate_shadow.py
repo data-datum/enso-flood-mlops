@@ -1,22 +1,19 @@
-from pathlib import Path
-import duckdb
-import mlflow
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
-import numpy as np
-import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_pinball_loss
 
-DB_PATH = Path("data/flood_monitor.duckdb")
+from src.common.db import get_connection
+from src.common.ml_utils import configure_mlflow
+
 MODEL_NAME = "enso_flood_quantile_lgbm"
 MIN_EVAL_SAMPLES = 30  # Mínimo de pares predicción-realidad para promover @shadow
 
 
 def evaluate_and_promote_shadow() -> dict[str, float]:
-    mlflow.set_tracking_uri("sqlite:///mlflow.db")
+    configure_mlflow()
     client = MlflowClient()
 
-    con = duckdb.connect(str(DB_PATH))
+    con = get_connection(read_only=True)
     try:
         # Cruzar prediction_logs contra realidad observada en raw_observations
         eval_pdf = con.sql(
