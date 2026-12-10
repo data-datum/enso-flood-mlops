@@ -1,12 +1,13 @@
 import argparse
 from datetime import date, timedelta
 from pathlib import Path
+import time
 import duckdb
-import httpx
 import polars as pl
 from loguru import logger
 
 from src.common.db import get_connection
+from src.common.http_utils import get_with_retry
 from src.common.time_utils import today_ar
 from src.ingestion.contracts import RawObservationSchema, validate_and_quarantine
 from src.ingestion.fetch_enso import fetch_latest_oni
@@ -24,8 +25,7 @@ def fetch_historical_precip(lat: float, lon: float, start_date: date, end_date: 
         "daily": "precipitation_sum",
         "timezone": "America/Argentina/Buenos_Aires",
     }
-    resp = httpx.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=60.0)
-    resp.raise_for_status()
+    resp = get_with_retry(OPEN_METEO_ARCHIVE_URL, params=params, timeout=60.0)
     daily = resp.json()["daily"]
 
     return pl.DataFrame({
@@ -83,6 +83,7 @@ def run_historical_backfill(years_back: int = 3, db_path: Path | None = None) ->
             )
 
             all_stations_dfs.append(df_merged)
+            time.sleep(0.5)
 
         full_history = pl.concat(all_stations_dfs)
         clean_history = validate_and_quarantine(

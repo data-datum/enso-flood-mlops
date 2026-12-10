@@ -1,10 +1,10 @@
 from datetime import date, timedelta
 
-import httpx
 import polars as pl
 from loguru import logger
 
 from src.common.db import get_connection
+from src.common.http_utils import get_with_retry
 from src.common.time_utils import today_ar
 from src.ingestion.contracts import (
     ForecastInputSchema,
@@ -36,8 +36,7 @@ def fetch_station_weather(lat: float, lon: float, past_days: int = 3) -> dict:
         "forecast_days": 16,  # Hoy (t) + 15 días futuros (t+1..t+15)
         "timezone": "America/Argentina/Buenos_Aires",
     }
-    resp = httpx.get(OPEN_METEO_URL, params=params, timeout=30.0)
-    resp.raise_for_status()
+    resp = get_with_retry(OPEN_METEO_URL, params=params, timeout=30.0)
     return resp.json()["daily"]
 
 

@@ -1,6 +1,7 @@
-import httpx
 import polars as pl
 from loguru import logger
+
+from src.common.http_utils import get_with_retry
 
 NOAA_ONI_URL = "https://psl.noaa.gov/data/correlation/oni.data"
 
@@ -8,8 +9,7 @@ NOAA_ONI_URL = "https://psl.noaa.gov/data/correlation/oni.data"
 def fetch_latest_oni() -> pl.DataFrame:
     """Descarga la tabla histórica mensual del índice ONI desde NOAA PSL."""
     logger.info("Descargando índice ONI desde NOAA...")
-    response = httpx.get(NOAA_ONI_URL, timeout=30.0)
-    response.raise_for_status()
+    response = get_with_retry(NOAA_ONI_URL, timeout=30.0)
 
     lines = response.text.strip().splitlines()
     records = []

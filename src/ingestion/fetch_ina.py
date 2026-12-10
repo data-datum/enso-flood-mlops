@@ -3,6 +3,8 @@ import httpx
 import polars as pl
 from loguru import logger
 
+from src.common.http_utils import get_with_retry
+
 INA_BASE_URL = "https://alerta.ina.gob.ar/a5"
 RIVER_LEVEL_VAR_ID = 2  # Altura / Nivel hidrométrico
 HEADERS = {"User-Agent": "enso-flood-mlops/0.1 (research-monitoring)"}
@@ -13,8 +15,7 @@ def _get_ina_series_id(client: httpx.Client, ina_station_id: int) -> int | None:
     url = f"{INA_BASE_URL}/obs/puntual/series"
     params = {"estacion_id": ina_station_id, "var_id": RIVER_LEVEL_VAR_ID, "format": "json"}
     try:
-        resp = client.get(url, params=params, timeout=20.0)
-        resp.raise_for_status()
+        resp = get_with_retry(url, params=params, timeout=20.0, client=client)
         payload = resp.json()
         series_list = payload.get("rows", payload) if isinstance(payload, dict) else payload
         if series_list and isinstance(series_list, list):
@@ -54,8 +55,12 @@ def fetch_ina_river_level(
                 "format": "json",
             }
             try:
-                resp = client.get(f"{INA_BASE_URL}/obs/puntual/observaciones", params=params, timeout=30.0)
-                resp.raise_for_status()
+                resp = get_with_retry(
+                    f"{INA_BASE_URL}/obs/puntual/observaciones",
+                    params=params,
+                    timeout=30.0,
+                    client=client,
+                )
                 payload = resp.json()
                 obs_list = payload.get("rows", payload) if isinstance(payload, dict) else payload
 
