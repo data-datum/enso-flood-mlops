@@ -14,8 +14,8 @@ app = FastAPI(
 
 def _safe_scalar(con: duckdb.DuckDBPyConnection, query: str):
     try:
-        row = con.sql(query).fetchone()
-        return row[0] if row else None
+        rows = con.sql(query).fetchall()
+        return rows[0][0] if rows else None
     except duckdb.CatalogException:
         return None
 

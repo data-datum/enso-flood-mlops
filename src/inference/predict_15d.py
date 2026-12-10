@@ -27,14 +27,14 @@ def run_daily_inference(issued_date: str | None = None) -> pd.DataFrame:
     try:
         n_fc = con.execute(
             "SELECT COUNT(*) FROM forecast_inputs WHERE issued_date = ?", [issued]
-        ).fetchone()[0]
+        ).fetchall()[0][0]
         if n_fc == 0:
             raise RuntimeError(f"No hay pronóstico de lluvia con issued_date={issued}.")
 
         fs_df = pl.from_arrow(con.sql("SELECT * FROM feature_store_daily").to_arrow_table())
         inf_pl = build_inference_matrix(con, fs_df, issued_date=issued)
 
-        n_expected = con.execute("SELECT COUNT(*) FROM stations").fetchone()[0] * 15
+        n_expected = con.execute("SELECT COUNT(*) FROM stations").fetchall()[0][0] * 15
         if inf_pl.is_empty():
             raise ValueError(f"Matriz de inferencia vacía para issued_date={issued}.")
         if len(inf_pl) < n_expected:

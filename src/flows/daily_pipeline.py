@@ -78,7 +78,7 @@ def assert_fresh_inputs() -> None:
     try:
         n_fc = con.execute(
             "SELECT COUNT(*) FROM forecast_inputs WHERE issued_date = ?", [today]
-        ).fetchone()[0]
+        ).fetchall()[0][0]
         last_by_station = con.execute(
             "SELECT station_id, MAX(event_date) FROM raw_observations "
             "WHERE river_level_m IS NOT NULL GROUP BY station_id"
