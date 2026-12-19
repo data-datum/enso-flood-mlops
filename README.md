@@ -153,7 +153,47 @@ docker run --env-file .env -p 8000:8000 enso-flood-api
 - Swagger UI: http://127.0.0.1:8000/docs
 - Health Check: http://127.0.0.1:8000/health
 - Latest Alerts JSON: http://127.0.0.1:8000/alerts/latest
+- Unified History + 15d Forecast JSON: http://127.0.0.1:8000/series/AR_COR_001
+- Stations Overview JSON: http://127.0.0.1:8000/overview
 - Prometheus Metrics: http://127.0.0.1:8000/metrics
+
+### 5. Monitoring Stack (Prometheus + Grafana)
+
+Launch FastAPI, Prometheus, and Grafana with pre-provisioned datasources (`Prometheus` + `Infinity`) and the 15-day hydrological dashboard:
+
+```bash
+docker compose up -d --build
+```
+
+- **Grafana Dashboard**: http://localhost:3000 (default credentials: `admin` / `admin`, configurable via `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD` in `.env`)
+- **Prometheus UI**: http://localhost:9090
+- **FastAPI Docs**: http://localhost:8000/docs
+
+The stack works with both `DB_BACKEND=local` (mounting `./data:/app/data`) and `DB_BACKEND=motherduck` (configured in `.env`).
+
+To stop the stack:
+
+```bash
+docker compose down
+```
+
+#### Alternative: Native Windows (without Docker)
+
+If Docker Desktop / WSL2 virtualization is not enabled, run the portable Windows stack directly:
+
+```powershell
+.\monitoring\start_local.ps1
+```
+
+This downloads portable Prometheus + Grafana binaries into `.monitoring_bin/` (gitignored), installs the Infinity plugin, and starts FastAPI (`:8000`), Prometheus (`:9090`), and Grafana (`:3000`). Stop all three services with:
+
+```powershell
+.\monitoring\stop_local.ps1
+```
+
+#### Production Deployment (FastAPI Cloud + Grafana Cloud Free)
+
+For a zero-cost production setup (FastAPI on Render/Cloud Run protected by `X-API-Key` + daily metric push from GitHub Actions to Grafana Cloud + importable dashboard `monitoring/grafana/dashboards/enso_flood_dashboard_cloud.json`), follow [monitoring/DEPLOY_GRAFANA_CLOUD.md](monitoring/DEPLOY_GRAFANA_CLOUD.md).
 
 
 

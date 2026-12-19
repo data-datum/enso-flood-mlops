@@ -1,0 +1,14 @@
+apiVersion: 1
+
+providers:
+  - name: "ENSO Flood Dashboards"
+    orgId: 1
+    folder: "ENSO Flood Monitor"
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

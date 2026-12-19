@@ -47,6 +47,15 @@ jobs:
           mkdir -p data
           python -m src.flows.daily_pipeline
 
+      - name: Push daily metrics to Grafana Cloud
+        continue-on-error: true
+        env:
+          GRAFANA_CLOUD_INFLUX_URL: ${{ secrets.GRAFANA_CLOUD_INFLUX_URL }}
+          GRAFANA_CLOUD_PROM_USER: ${{ secrets.GRAFANA_CLOUD_PROM_USER }}
+          GRAFANA_CLOUD_API_TOKEN: ${{ secrets.GRAFANA_CLOUD_API_TOKEN }}
+        run: |
+          python -m src.monitoring.push_grafana_cloud
+
       - name: Notify failure on Telegram
         if: failure()
         env:

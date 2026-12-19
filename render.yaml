@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: enso-flood-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DB_BACKEND
+        value: motherduck
+      - key: MOTHERDUCK_DB
+        value: flood_monitor
+      - key: MOTHERDUCK_TOKEN
+        sync: false
+      - key: API_KEY
+        sync: false

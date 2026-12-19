@@ -19,6 +19,7 @@ data/quarantine/
 data/parquet_backup/
 mlflow.db
 mlruns/
+.monitoring_bin/
 
 # Sistema operativo e IDE
 .DS_Store

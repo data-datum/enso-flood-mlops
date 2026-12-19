@@ -7,4 +7,6 @@ __pycache__
 data/
 mlflow.db
 mlruns
+.monitoring_bin
+monitoring
 
