@@ -709,7 +709,7 @@
           "root_selector": "",
           "source": "url",
           "type": "json",
-          "url": "/series/${station}?days_back=30",
+          "url": "${api_url}/series/${station}?days_back=30",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -829,7 +829,7 @@
           "root_selector": "forecast_15d",
           "source": "url",
           "type": "json",
-          "url": "/forecast/${station}",
+          "url": "${api_url}/forecast/${station}",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -1089,7 +1089,7 @@
           "root_selector": "",
           "source": "url",
           "type": "json",
-          "url": "/overview",
+          "url": "${api_url}/overview",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -1114,7 +1114,9 @@
             "fillOpacity": 10,
             "lineInterpolation": "smooth",
             "lineWidth": 2,
-            "showPoints": "auto"
+            "pointSize": 6,
+            "showPoints": "always",
+            "spanNulls": true
           },
           "decimals": 1,
           "max": 1,
@@ -1152,13 +1154,13 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "station_max_flood_prob_15d",
+          "expr": "last_over_time(station_max_flood_prob_15d[1d])",
           "legendFormat": "{{station_id}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "timeFrom": "30d",
+      "timeFrom": "14d",
       "title": "Histórico Prometheus — Prob. Máx. de Crecida 15d",
       "type": "timeseries"
     },
@@ -1177,7 +1179,9 @@
             "fillOpacity": 10,
             "lineInterpolation": "smooth",
             "lineWidth": 2,
-            "showPoints": "auto"
+            "pointSize": 6,
+            "showPoints": "always",
+            "spanNulls": true
           },
           "decimals": 2,
           "unit": "lengthm"
@@ -1213,7 +1217,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "station_peak_p90_meters",
+          "expr": "last_over_time(station_peak_p90_meters[1d])",
           "legendFormat": "P90 {{station_id}}",
           "range": true,
           "refId": "A"
@@ -1224,13 +1228,13 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "station_latest_river_level_meters",
+          "expr": "last_over_time(station_latest_river_level_meters[1d])",
           "legendFormat": "Obs {{station_id}}",
           "range": true,
           "refId": "B"
         }
       ],
-      "timeFrom": "30d",
+      "timeFrom": "14d",
       "title": "Histórico Prometheus — Pico P90 vs. Nivel Actual (m)",
       "type": "timeseries"
     }
@@ -1282,6 +1286,26 @@
         "queryValue": "",
         "skipUrlSync": false,
         "type": "custom"
+      },
+      {
+        "current": {
+          "selected": false,
+          "text": "https://enso-flood-mlops.onrender.com",
+          "value": "https://enso-flood-mlops.onrender.com"
+        },
+        "hide": 2,
+        "label": "API Base URL",
+        "name": "api_url",
+        "options": [
+          {
+            "selected": true,
+            "text": "https://enso-flood-mlops.onrender.com",
+            "value": "https://enso-flood-mlops.onrender.com"
+          }
+        ],
+        "query": "https://enso-flood-mlops.onrender.com",
+        "skipUrlSync": true,
+        "type": "constant"
       }
     ]
   },
